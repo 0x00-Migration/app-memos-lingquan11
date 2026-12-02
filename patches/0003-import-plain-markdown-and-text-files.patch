@@ -1,0 +1,139 @@
+--- a/web/src/components/Settings/MemoExportSection.tsx
++++ b/web/src/components/Settings/MemoExportSection.tsx
+@@ -3,12 +3,15 @@
+ import { Button, Field, Fieldset, Radio, RadioGroup } from "@usememos/ui";
+ import dayjs from "dayjs";
+ import { DownloadIcon, UploadIcon } from "lucide-react";
++import { useQueryClient } from "@tanstack/react-query";
+ import { useRef, useState } from "react";
++import { memoServiceClient } from "@/connect";
+ import useCurrentUser from "@/hooks/useCurrentUser";
+ import { getErrorMessage } from "@/lib/error";
+ import { importStagedMemos, type StagedMemoImport, stageMemoImport } from "@/lib/memo-export";
+ import { showErrorToast, toast } from "@/lib/toast";
+ import type { ImportMemosIssue, ImportMemosReport } from "@/types/proto/api/user_service_pb";
++import { Visibility } from "@/types/proto/api/memo_service_pb";
+ import { ImportMemosRequest_ConflictPolicy, User_Role } from "@/types/proto/api/user_service_pb";
+ import { useTranslate } from "@/utils/i18n";
+ import SettingGroup from "./SettingGroup";
+@@ -53,6 +56,77 @@
+   );
+ };
+ 
++// Dopame OS build (patch 0003): import plain Markdown or text files, one private memo per file.
++// Memos' own import only reads a Memos export ZIP; this lets notes from other apps come in directly.
++const PLAIN_IMPORT_ACCEPT = ".md,.markdown,.txt,text/markdown,text/plain";
++
++const PlainFileImport = () => {
++  const t = useTranslate();
++  const queryClient = useQueryClient();
++  const inputRef = useRef<HTMLInputElement>(null);
++  const [busy, setBusy] = useState(false);
++
++  const handleChosen = async (event: React.ChangeEvent<HTMLInputElement>) => {
++    const files = Array.from(event.target.files ?? []);
++    event.target.value = "";
++    if (files.length === 0) return;
++    setBusy(true);
++    let created = 0;
++    let empty = 0;
++    try {
++      for (const file of files) {
++        const content = (await file.text()).replace(/^\uFEFF/, "").trim();
++        if (!content) {
++          empty += 1;
++          continue;
++        }
++        try {
++          await memoServiceClient.createMemo({ memo: { content, visibility: Visibility.PRIVATE } });
++          created += 1;
++        } catch (error) {
++          showErrorToast(getErrorMessage(error, t("setting.memo-export.plain-import-failed", { name: file.name })));
++        }
++      }
++    } finally {
++      setBusy(false);
++      void queryClient.invalidateQueries();
++    }
++    if (created > 0) toast.add({ title: t("setting.memo-export.plain-import-success", { count: created }), type: "success" });
++    if (empty > 0) showErrorToast(t("setting.memo-export.plain-import-empty", { count: empty }));
++  };
++
++  return (
++    <SettingGroup
++      showSeparator
++      title={t("setting.memo-export.plain-import-title")}
++      description={t("setting.memo-export.plain-import-description")}
++    >
++      <input
++        ref={inputRef}
++        type="file"
++        multiple
++        accept={PLAIN_IMPORT_ACCEPT}
++        className="hidden"
++        aria-label={t("setting.memo-export.plain-import-label")}
++        onChange={handleChosen}
++      />
++      <SettingList>
++        <SettingListItem label={t("setting.memo-export.plain-import-label")} description={t("setting.memo-export.plain-import-detail")}>
++          <Button
++            variant="neutral"
++            disabled={busy}
++            onClick={() => inputRef.current?.click()}
++            icon={<UploadIcon />}
++            aria-label={t("setting.memo-export.plain-import-title")}
++          >
++            {busy ? t("setting.memo-export.importing") : t("setting.memo-export.plain-import-action")}
++          </Button>
++        </SettingListItem>
++      </SettingList>
++    </SettingGroup>
++  );
++};
++
+ const MemoExportSection = () => {
+   const t = useTranslate();
+   const user = useCurrentUser();
+@@ -208,6 +282,8 @@
+           </div>
+         )}
+       </SettingGroup>
++
++      <PlainFileImport />
+     </SettingSection>
+   );
+ };
+--- a/web/src/locales/en.json
++++ b/web/src/locales/en.json
+@@ -809,6 +809,14 @@
+       "import-label": "Upload file",
+       "import-success": "Imported {{created}} new and updated {{updated}} memos.",
+       "import-title": "Import memos",
++      "plain-import-title": "Import Markdown or text files",
++      "plain-import-description": "Each .md or .txt file becomes one private memo, and #tags in its text are recognized. Added in the Dopame OS build.",
++      "plain-import-label": "Markdown / text files",
++      "plain-import-detail": "Select one or more .md, .markdown or .txt files.",
++      "plain-import-action": "Choose files",
++      "plain-import-success": "Imported {{count}} memos from files.",
++      "plain-import-failed": "Could not import {{name}}.",
++      "plain-import-empty": "Skipped {{count}} empty files.",
+       "importing": "Importing…",
+       "label": "Export & Import",
+       "policy-duplicate": "Create a copy",
+--- a/web/src/locales/zh-Hans.json
++++ b/web/src/locales/zh-Hans.json
+@@ -1146,6 +1146,14 @@
+       "import-label": "上传文件",
+       "import-success": "已导入 {{created}} 条新备忘录，并更新 {{updated}} 条备忘录。",
+       "import-title": "导入",
++      "plain-import-title": "导入 Markdown 或文本文件",
++      "plain-import-description": "每个 .md 或 .txt 文件变成一条仅自己可见的备忘，正文里的 #标签 会被识别。Dopame OS 版新增。",
++      "plain-import-label": "Markdown / 文本文件",
++      "plain-import-detail": "可以一次选多个 .md、.markdown 或 .txt 文件。",
++      "plain-import-action": "选择文件",
++      "plain-import-success": "已从文件导入 {{count}} 条备忘。",
++      "plain-import-failed": "导入 {{name}} 失败。",
++      "plain-import-empty": "跳过了 {{count}} 个空文件。",
+       "importing": "正在导入…",
+       "label": "导出和导入",
+       "policy-duplicate": "创建副本",

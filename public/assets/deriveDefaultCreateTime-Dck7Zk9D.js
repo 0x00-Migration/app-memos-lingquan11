@@ -1,1 +1,0 @@
-import{Lt as e}from"./index-CrU5KTBZ.js";function t(e,t=new Date){let r=e.find(e=>e.factor===`displayTime`);if(r)return n(r.value,t)}function n(t,n=new Date){let i=e(t);if(i)return r(i,n)}function r(e,t=new Date){let n=new Date(e);return n.setHours(t.getHours(),t.getMinutes(),t.getSeconds(),0),n}function i(e,t,n=new Date){return!e||!t||e!==t?e:r(e,n)}export{t as n,i as r,n as t};

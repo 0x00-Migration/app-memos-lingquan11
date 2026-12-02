@@ -1,0 +1,23 @@
+--- a/web/src/components/MemoEditor/view/MemoContentView.tsx
++++ b/web/src/components/MemoEditor/view/MemoContentView.tsx
+@@ -143,6 +143,9 @@
+           onTagClick={navigateToTag}
+           onMentionClick={(username) => navigate(getCreatorHomePath(username))}
+           className="memo-content-root"
++          // Dopame OS build (patch 0002): name the read-only memo body after its first line, so assistants
++          // that act on the accessibility tree (Dopame's 总管) can tell memos apart.
++          attributes={{ "aria-label": memoAccessibleName(content) }}
+         />
+         {cards.map((card) => createPortal(<LinkPreview href={card.href} />, card.element, String(card.key)))}
+       </div>
+@@ -150,4 +153,10 @@
+   );
+ };
+ 
++/** "Memo: <first non-empty line>", trimmed to 60 characters. */
++function memoAccessibleName(content: string): string {
++  const first = content.split("\n").map((line) => line.trim()).find((line) => line !== "") ?? "";
++  return first ? `Memo: ${first.length > 60 ? `${first.slice(0, 60)}…` : first}` : "Memo";
++}
++
+ export const MemoContentView = memo(MemoContentViewImpl);
