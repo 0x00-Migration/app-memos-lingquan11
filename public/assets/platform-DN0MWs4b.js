@@ -1,0 +1,1 @@
+function e(){if(typeof navigator>`u`)return!1;let e=navigator,t=e.userAgentData?.platform??e.platform??``;return/mac|iphone|ipad|ipod/i.test(t)}function t(){return e()?`⌘`:`Ctrl`}export{t};
