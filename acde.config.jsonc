@@ -4,12 +4,13 @@
   // acde:* modules (import { fs } from 'acde:fs'), granted by capabilities. For editor types write
   // /// <reference types="@acde/api/app" /> (the app modules; shell modules are only for desktops and their own apps).
   "type": "app",
-  "id": "my-app",
-  "label": "My App",
+  "id": "memos",
+  "label": "Memos",
   // icon: a freedesktop icon name (application-x-executable, accessories-calculator …) or an .svg / .png in the project (like "icon.svg"),
   // copied into the package at build time.
-  "icon": "application-x-executable",
-  "entry": "index.html",
+  "icon": "icon.svg",
+  "entry": "/",
+  "size": [1100, 760],
   // capabilities: the system features the app uses. "fs": true gives the app's private folder and the folders the user
   // picks for it; name public places in fs.roots, and declaring one is what gives the app access to it:
   // "fs": { "roots": ["documents"] }
