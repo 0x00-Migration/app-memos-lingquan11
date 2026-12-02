@@ -15,7 +15,8 @@
   // picks for it; name public places in fs.roots, and declaring one is what gives the app access to it:
   // "fs": { "roots": ["documents"] }
   // (desktop, documents, downloads, music, pictures, videos).
-  "capabilities": {},
+  // openFiles：站外链接交给系统默认浏览器（public/dopame/bridge.js 里的打开链接入口）
+  "capabilities": { "openFiles": true },
   // optional: capabilities the app can run without; they are not imported statically but taken with
   // await import('acde:<name>'), which rejects where the platform lacks them.
   "optional": [],
@@ -24,5 +25,284 @@
   // requests: the private requests the app accepts (another app calls open('my-app', { kind: '<name>' }));
   // schemes: the URL schemes whose links it opens (lower case, without the colon).
   "requests": [],
-  "schemes": []
+  "schemes": [],
+  // 总管调用（随 acdev 下一版提供；处理函数在 public/dopame/bridge.js，用 acde:actions 登记）
+  "actions": [
+    {
+      "name": "create_memo",
+      "description": "在 Memos 里写一条新备忘。正文用 Markdown，写在正文里的 #标签（如 #工作）会被自动识别成标签。返回新备忘的资源名（memos/<id>）、正文和识别出的标签。需要用户已登录。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "content": {
+            "type": "string",
+            "description": "备忘正文（Markdown），可包含 #标签"
+          },
+          "visibility": {
+            "type": "string",
+            "enum": [
+              "PRIVATE",
+              "PROTECTED",
+              "PUBLIC"
+            ],
+            "description": "可见性，默认 PRIVATE（仅自己）"
+          }
+        },
+        "required": [
+          "content"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "备忘的资源名，形如 memos/<id>"
+          },
+          "content": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "visibility": {
+            "type": "string"
+          },
+          "createTime": {
+            "type": "string"
+          },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "filename": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "annotations": {
+        "destructive": false
+      }
+    },
+    {
+      "name": "attach_image",
+      "description": "给一条已有的备忘附一张图片。传入备忘资源名（memos/<id>，可由 create_memo 或 search_memos 得到）、文件名、图片 MIME 类型和 base64 编码的图片内容。返回新附件的信息和更新后的备忘。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "memo": {
+            "type": "string",
+            "description": "备忘资源名，形如 memos/<id>"
+          },
+          "filename": {
+            "type": "string",
+            "description": "图片文件名，如 photo.png"
+          },
+          "mimeType": {
+            "type": "string",
+            "description": "图片的 MIME 类型，必须是 image/*，如 image/png"
+          },
+          "contentBase64": {
+            "type": "string",
+            "description": "图片内容的 base64 编码"
+          }
+        },
+        "required": [
+          "memo",
+          "filename",
+          "mimeType",
+          "contentBase64"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "attachment": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "filename": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string"
+              },
+              "size": {
+                "type": "number"
+              }
+            }
+          },
+          "memo": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "备忘的资源名，形如 memos/<id>"
+              },
+              "content": {
+                "type": "string"
+              },
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "visibility": {
+                "type": "string"
+              },
+              "createTime": {
+                "type": "string"
+              },
+              "attachments": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "filename": {
+                      "type": "string"
+                    },
+                    "type": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "annotations": {
+        "destructive": false
+      }
+    },
+    {
+      "name": "search_memos",
+      "description": "搜索备忘：按关键字搜正文、按标签筛选，或两者同时用（都不传时返回最新的备忘）。返回匹配的备忘列表（资源名、正文、标签、附件）。只读。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "keyword": {
+            "type": "string",
+            "description": "要在正文里查找的关键字"
+          },
+          "tag": {
+            "type": "string",
+            "description": "只看带这个标签的备忘，不带 #"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "description": "最多返回几条，默认 20"
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "count": {
+            "type": "integer"
+          },
+          "memos": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "description": "备忘的资源名，形如 memos/<id>"
+                },
+                "content": {
+                  "type": "string"
+                },
+                "tags": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "visibility": {
+                  "type": "string"
+                },
+                "createTime": {
+                  "type": "string"
+                },
+                "attachments": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "filename": {
+                        "type": "string"
+                      },
+                      "type": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "annotations": {
+        "destructive": false,
+        "toolRisk": "readOnly"
+      }
+    },
+    {
+      "name": "list_tags",
+      "description": "列出当前用户用过的所有标签和每个标签下的备忘数，按备忘数从多到少排列。用于按标签筛选前先看有哪些标签。只读。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "tag": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      },
+      "annotations": {
+        "destructive": false,
+        "toolRisk": "readOnly"
+      }
+    }
+  ]
 }
