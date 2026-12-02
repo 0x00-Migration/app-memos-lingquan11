@@ -1,0 +1,296 @@
+--- a/web/src/components/MemoEditor/edit/Editor.tsx
++++ b/web/src/components/MemoEditor/edit/Editor.tsx
+@@ -1,15 +1,19 @@
+-import type { EditorMode, Editor as MarkdownEditorInstance } from "@usememos/editor";
++import type { EditorMode } from "@usememos/editor";
+ import { forwardRef, useImperativeHandle, useLayoutEffect, useMemo, useRef } from "react";
+-import { useTagCounts } from "@/hooks/useUserQueries";
+-import { MEMO_FOCUS_EDITOR_THEME } from "@/lib/memo-markdown";
++import { collectTags, parseMemoMarkdown } from "@/lib/memo-markdown";
+ import { cn } from "@/lib/utils";
+ import type { Attachment } from "@/types/proto/api/attachment_service_pb";
+ import { useTranslate } from "@/utils/i18n";
+-import { MemoMarkdown } from "../MemoMarkdown";
+-import { createController } from "./controller";
+-import type { EditorController } from "./types/editorController";
++import { isCompleteTagValue } from "@/utils/tag-grammar";
++import type { EditorController, EditorSelection } from "./types/editorController";
+ import "./editor.css";
+-import { buildEditorExtensions, type EditorFileOrigin, type TagAction } from "./extensions";
++import type { EditorFileOrigin } from "./extensions";
++
++// Dopame OS build (patch 0001): the Dopame runtime delivers text input only to
++// <input> and <textarea>, never to contenteditable elements, so the rich editor
++// (@usememos/editor, contenteditable) cannot be typed into there. The composer
++// uses a plain <textarea> holding the memo's Markdown instead, behind the same
++// EditorController contract, so the rest of the app is unchanged.
+ 
+ interface EditorProps {
+   className: string;
+@@ -22,92 +26,202 @@
+   /** Invoked by the in-editor save shortcut (Cmd/Ctrl+Enter). */
+   onSubmit: () => void;
+   isFocusMode?: boolean;
+-  /** Rich text, or the whole memo as Markdown text. Switching changes no text. */
++  /** Kept for the contract; the textarea always holds Markdown source. */
+   mode?: EditorMode;
+-  /** The draft's attachments, so images of managed attachments show. */
+   attachments?: readonly Attachment[];
+ }
+ 
+-const EDITOR_ATTRIBUTES = {
+-  // Memos is a prose editor: keep the browser's text assistance on. Autocorrect
+-  // also keeps Windows TSF input out of Chrome's autocorrect-suppression path,
+-  // which has dropped committed text from the emoji picker.
+-  autocorrect: "on",
+-  autocapitalize: "on",
+-  spellcheck: "true",
+-};
++type TextSelection = { start: number; end: number };
++
++const TASK_LINE = /^(\s*)(?:[-*+]\s+\[[ xX]\]\s+)/;
++const LIST_LINE = /^(\s*)[-*+]\s+/;
++
++/** Insert `text` at [start, end) and return the new value and caret. */
++function splice(value: string, start: number, end: number, text: string): { value: string; caret: number } {
++  return { value: value.slice(0, start) + text + value.slice(end), caret: start + text.length };
++}
++
++/** Pads `markdown` with newlines so it sits as a block of its own at `at`. */
++function asBlock(value: string, at: number, markdown: string): string {
++  const before = at > 0 && value[at - 1] !== "\n" ? "\n" : "";
++  const after = at < value.length && value[at] !== "\n" ? "\n" : "";
++  return `${before}${markdown}${after}`;
++}
+ 
+-/** The composer's editor: MemoMarkdown, editable, with the composer's extensions, behind the EditorController contract. */
+ const Editor = forwardRef(function Editor(props: EditorProps, ref: React.ForwardedRef<EditorController>) {
+-  const { className, value, placeholder, onContentChange, onFiles, onSubmit, isFocusMode, mode, attachments } = props;
++  const { className, value, placeholder, onContentChange, onFiles, onSubmit, isFocusMode } = props;
+   const t = useTranslate();
+-  const editorRef = useRef<MarkdownEditorInstance | null>(null);
+-  // The extensions read the latest callbacks through refs, written after commit so
+-  // a render React discards never leaves its callbacks behind.
++  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
++  const emittedRef = useRef<string>(value);
+   const onContentChangeRef = useRef(onContentChange);
+-  const tagActionRef = useRef<TagAction | undefined>(undefined);
+   const onFilesRef = useRef(onFiles);
++  const onSubmitRef = useRef(onSubmit);
+   useLayoutEffect(() => {
+     onContentChangeRef.current = onContentChange;
+     onFilesRef.current = onFiles;
+-    tagActionRef.current = props.onSuggestTags ? { label: t("editor.suggest-tags"), request: props.onSuggestTags } : undefined;
++    onSubmitRef.current = onSubmit;
+   });
+-  // A user can only author their own memos. Reuse the current-user stats query
+-  // instead of fetching and aggregating every user's tags for autocomplete.
+-  const { data: tagData } = useTagCounts(true);
+-  const tagsRef = useRef<string[]>([]);
+-  tagsRef.current = useMemo(
+-    () =>
+-      Object.entries(tagData ?? {})
+-        .sort(([a, aCount], [b, bCount]) => bCount - aCount || a.localeCompare(b))
+-        .map(([tag]) => tag),
+-    [tagData],
+-  );
+-
+-  const controller = useMemo(
+-    () =>
+-      createController(
+-        () => editorRef.current,
+-        (markdown) => onContentChangeRef.current(markdown),
+-      ),
+-    [],
+-  );
++
++  // Apply an outside value (a draft restored, the composer cleared after save),
++  // but never echo back what the textarea itself emitted.
++  useLayoutEffect(() => {
++    const el = textareaRef.current;
++    if (el && value !== emittedRef.current && value !== el.value) {
++      el.value = value;
++      emittedRef.current = value;
++    }
++  }, [value]);
++
++  const controller = useMemo<EditorController>(() => {
++    const el = () => textareaRef.current;
++    const read = () => el()?.value ?? "";
++    const emit = (next: string, caret?: number) => {
++      const node = el();
++      if (!node) return;
++      node.value = next;
++      if (caret !== undefined) node.setSelectionRange(caret, caret);
++      emittedRef.current = next;
++      onContentChangeRef.current(next);
++    };
++    const caret = (): TextSelection => {
++      const node = el();
++      return node ? { start: node.selectionStart, end: node.selectionEnd } : { start: read().length, end: read().length };
++    };
++    const tags = () => collectTags(parseMemoMarkdown(read()).blocks);
++    const anchors = new Map<string, number>();
++
++    return {
++      focus: () => el()?.focus(),
++      hasFocus: () => !!el() && document.activeElement === el(),
++      isEmpty: () => read().trim() === "",
++      getMarkdown: read,
++      setMarkdown: (markdown) => emit(markdown, markdown.length),
++      insertMarkdown: (markdown) => {
++        if (!markdown) return;
++        const value = read();
++        // At the caret, keeping any highlighted text, as a block of its own.
++        const at = caret().end;
++        const { value: next, caret: end } = splice(value, at, at, asBlock(value, at, markdown));
++        emit(next, end);
++        el()?.focus();
++      },
++      getTags: tags,
++      hasChecklist: () => read().split("\n").some((line) => TASK_LINE.test(line)),
++      insertTag: (tag) => {
++        if (!isCompleteTagValue(tag) || tags().includes(tag)) return false;
++        const value = read();
++        const at = caret().end;
++        const before = at > 0 && !/\s/.test(value[at - 1]) ? " " : "";
++        const after = at < value.length && !/\s/.test(value[at]) ? " " : "";
++        const { value: next, caret: end } = splice(value, at, at, `${before}#${tag}${after || " "}`);
++        emit(next, end);
++        el()?.focus();
++        return true;
++      },
++      createUploadAnchor: (descriptor) => {
++        anchors.set(descriptor.id, caret().end);
++      },
++      updateUploadAnchor: () => {},
++      resolveUploadAnchor: (id, markdown) => {
++        const at = anchors.get(id);
++        anchors.delete(id);
++        if (at === undefined || !markdown) return;
++        const value = read();
++        const pos = Math.min(at, value.length);
++        const { value: next, caret: end } = splice(value, pos, pos, asBlock(value, pos, markdown));
++        emit(next, end);
++      },
++      cancelUploadAnchor: (id) => {
++        anchors.delete(id);
++      },
++      getSelection: () => caret() as unknown as EditorSelection,
++      setSelection: (selection) => {
++        const s = selection as unknown as Partial<TextSelection>;
++        if (typeof s?.start === "number" && typeof s?.end === "number") el()?.setSelectionRange(s.start, s.end);
++      },
++      selectAll: () => el()?.select(),
++      toggleTaskList: () => {
++        const value = read();
++        const { start, end } = caret();
++        const lineStart = value.lastIndexOf("\n", start - 1) + 1;
++        const lineEndIdx = value.indexOf("\n", end);
++        const lineEnd = lineEndIdx === -1 ? value.length : lineEndIdx;
++        const lines = value.slice(lineStart, lineEnd).split("\n");
++        let changed = false;
++        const next = lines.map((line) => {
++          if (TASK_LINE.test(line)) return line;
++          changed = true;
++          return LIST_LINE.test(line) ? line.replace(LIST_LINE, "$1- [ ] ") : `- [ ] ${line}`;
++        });
++        if (!changed) return false;
++        const joined = next.join("\n");
++        emit(value.slice(0, lineStart) + joined + value.slice(lineEnd), lineStart + joined.length);
++        return true;
++      },
++    };
++  }, []);
+   useImperativeHandle(ref, () => controller, [controller]);
+ 
+-  // Created once: the editor keeps its extensions for its lifetime, so the
+-  // callbacks read the latest props through refs.
+-  const extensions = useMemo(
+-    () =>
+-      buildEditorExtensions({
+-        getTagAction: () => tagActionRef.current,
+-        getTags: () => tagsRef.current,
+-        onFiles: (files, origin) => onFilesRef.current(files, origin),
+-        // Read once, like the rest: the popup keeps the language the composer opened in.
+-        emojiLabel: t("editor.blocks.emoji"),
+-      }),
+-    [],
+-  );
++  const label = placeholder || t("editor.any-thoughts");
+ 
+   return (
+     <div
+       className={cn("relative flex w-full flex-col items-start justify-start bg-inherit", isFocusMode && "min-h-0 flex-1", className)}
+       data-focus-mode={isFocusMode || undefined}
+-      data-source-mode={mode === "source" || undefined}
++      data-source-mode
+     >
+       <div className={cn("memo-editor-scroller w-full text-base leading-6", isFocusMode && "min-h-0 flex-1")}>
+-        <MemoMarkdown
+-          editorRef={editorRef}
+-          value={value}
+-          editable
+-          onChange={onContentChange}
+-          onSubmit={onSubmit}
+-          placeholder={placeholder}
+-          mode={mode}
+-          attachments={attachments}
+-          extensions={extensions}
+-          attributes={EDITOR_ATTRIBUTES}
+-          theme={isFocusMode ? MEMO_FOCUS_EDITOR_THEME : undefined}
+-          className="memo-editor-root"
++        <textarea
++          ref={textareaRef}
++          className="memo-editor-root memo-editor-textarea"
++          defaultValue={value}
++          placeholder={label}
++          aria-label={label}
++          rows={3}
++          spellCheck
++          autoCapitalize="on"
++          onChange={(event) => {
++            emittedRef.current = event.currentTarget.value;
++            onContentChangeRef.current(event.currentTarget.value);
++          }}
++          onKeyDown={(event) => {
++            if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
++              event.preventDefault();
++              onSubmitRef.current();
++            }
++          }}
++          onPaste={(event) => {
++            const files = Array.from(event.clipboardData?.files ?? []);
++            if (files.length > 0) {
++              event.preventDefault();
++              onFilesRef.current(files, { source: "paste" });
++            }
++          }}
++          onDragOver={(event) => {
++            if (event.dataTransfer?.types.includes("Files")) event.preventDefault();
++          }}
++          onDrop={(event) => {
++            const files = Array.from(event.dataTransfer?.files ?? []);
++            if (files.length > 0) {
++              event.preventDefault();
++              onFilesRef.current(files, { source: "drop", position: null });
++            }
++          }}
++          style={
++            {
++              width: "100%",
++              minHeight: isFocusMode ? "100%" : "4.5rem",
++              resize: "none",
++              border: "none",
++              outline: "none",
++              background: "transparent",
++              color: "inherit",
++              font: "inherit",
++              lineHeight: "inherit",
++              padding: 0,
++              fieldSizing: "content",
++            } as React.CSSProperties
++          }
+         />
+       </div>
+     </div>
