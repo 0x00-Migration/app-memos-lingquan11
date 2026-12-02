@@ -1,7 +1,9 @@
 // 随包原生服务的看护层：拉起、就绪检测、崩溃重启、请求转发、退出清理。
-// 程序在哪里由 bundled.ts 决定；这里只管进程和通信。通信走 $ACDE_APP_SOCKETS 里的 AF_UNIX 套接字。
+// 程序在哪里由 bundled.ts 决定；这里只管进程和通信。
+// 通信优先走 $ACDE_APP_SOCKETS 里的 AF_UNIX 套接字；路径超过系统上限（Linux 108 字节）时改用 127.0.0.1 的空闲端口。
 import { spawn, type ChildProcess } from 'node:child_process'
 import { mkdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
+import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { locateBundled, type Located } from './bundled'
@@ -13,8 +15,10 @@ export type SidecarOptions = {
   program: string
   /** 应用数据目录下给这个服务用的子目录。 */
   dataSubdir: string
-  /** 由套接字路径和数据目录生成启动参数。 */
-  args: (ctx: { socket: string; dataDir: string }) => string[]
+  /** 启动参数（数据目录、配置目录等），不含监听方式。 */
+  args: (ctx: { dataDir: string }) => string[]
+  /** 两种监听方式各自的参数：优先 unix；套接字路径太长时用 tcp（只绑 127.0.0.1）。 */
+  listen: { unix: (socket: string) => string[]; tcp: (host: string, port: number) => string[] }
   /** 就绪探测用的路径，返回 2xx 即视为就绪。 */
   healthPath: string
   readyTimeoutMs?: number
@@ -25,6 +29,28 @@ export type SidecarOptions = {
 export type SidecarState = 'idle' | 'starting' | 'ready' | 'restarting' | 'failed' | 'stopped'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+/** sun_path 是 108 字节（含结尾的 0），留一点余量。 */
+const MAX_SOCKET_PATH = 100
+
+type Endpoint = { kind: 'unix'; socket: string } | { kind: 'tcp'; host: '127.0.0.1'; port: number }
+
+/**
+ * 找一个 127.0.0.1 上没人在听的端口。后端自己的 listen() 会被运行时改写成套接字，
+ * 所以不能用 listen(0) 取端口：随机挑一个，连不上就算空闲。
+ */
+async function pickFreePort(): Promise<number> {
+  for (let i = 0; i < 30; i++) {
+    const port = 20000 + Math.floor(Math.random() * 40000)
+    const inUse = await new Promise<boolean>((resolve) => {
+      const s = connect({ host: '127.0.0.1', port })
+      s.once('connect', () => { s.destroy(); resolve(true) })
+      s.once('error', () => resolve(false))
+    })
+    if (!inUse) return port
+  }
+  throw new Error('127.0.0.1 上找不到空闲端口')
+}
 
 export class Sidecar {
   readonly socket: string
@@ -38,6 +64,7 @@ export class Sidecar {
   private restarts: number[] = []
   private readyPromise: Promise<void> | null = null
   private stopping = false
+  private endpoint: Endpoint | null = null
 
   constructor(private readonly opts: SidecarOptions) {
     if (Buffer.byteLength(`${opts.name}.sock`) > 30) throw new Error(`套接字文件名太长：${opts.name}.sock`)
@@ -66,7 +93,14 @@ export class Sidecar {
       mkdirSync(join(this.socket, '..'), { recursive: true })
       await this.reapOrphan(this.located.path)
       rmSync(this.socket, { force: true }) // 上次被 SIGKILL 时可能留下旧套接字
-      const args = this.opts.args({ socket: this.socket, dataDir: this.dataDir })
+      this.endpoint = Buffer.byteLength(this.socket) <= MAX_SOCKET_PATH
+        ? { kind: 'unix', socket: this.socket }
+        : { kind: 'tcp', host: '127.0.0.1', port: await pickFreePort() }
+      if (this.endpoint.kind === 'tcp') console.error(`[sidecar] 套接字路径超过 ${MAX_SOCKET_PATH} 字节，改用 127.0.0.1:${this.endpoint.port}`)
+      const listen = this.endpoint.kind === 'unix'
+        ? this.opts.listen.unix(this.endpoint.socket)
+        : this.opts.listen.tcp(this.endpoint.host, this.endpoint.port)
+      const args = [...this.opts.args({ dataDir: this.dataDir }), ...listen]
       // 不设 detached：子进程和后端同一个进程组，运行时正常停止应用时会结束整个进程组。
       // 但实测后端被 SIGKILL、由运行时重启时，旧子进程不会被结束，所以还要靠 reapOrphan 兜底。
       const child = spawn(this.located.path, args, { cwd: this.dataDir, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -92,7 +126,7 @@ export class Sidecar {
     while (Date.now() < deadline) {
       if (child.exitCode !== null || child.signalCode !== null) throw new Error(`${this.opts.name} 启动后立即退出（${child.exitCode ?? child.signalCode}）`)
       try {
-        const res = await fetch(`http://localhost${this.opts.healthPath}`, { unix: this.socket } as RequestInit)
+        const res = await fetch(...this.target(this.opts.healthPath, {}))
         if (res.ok) return
       } catch {
         // 套接字还没建好
@@ -173,12 +207,19 @@ export class Sidecar {
       pid: this.child?.pid ?? null,
       layout: this.located?.layout ?? null,
       path: this.located?.path ?? null,
-      socket: this.socket,
+      endpoint: this.endpoint,
       dataDir: this.dataDir,
       restartsLastMinute: this.restarts.length,
       reapedOrphan: this.reaped,
       lastError: this.lastError || null,
     }
+  }
+
+  /** 按当前监听方式给出 fetch 的地址和选项。 */
+  private target(pathAndQuery: string, init: RequestInit): [string, RequestInit] {
+    const ep = this.endpoint
+    if (ep?.kind === 'tcp') return [`http://${ep.host}:${ep.port}${pathAndQuery}`, init]
+    return [`http://localhost${pathAndQuery}`, { ...init, unix: this.socket } as RequestInit]
   }
 
   /** 把页面的请求原样转给服务；path 不传时用原路径。服务没就绪时回 503 和原因。 */
@@ -194,14 +235,13 @@ export class Sidecar {
     headers.delete('host')
     const hasBody = req.method !== 'GET' && req.method !== 'HEAD'
     try {
-      const res = await fetch(`http://localhost${path ?? url.pathname}${url.search}`, {
-        unix: this.socket,
+      const res = await fetch(...this.target(`${path ?? url.pathname}${url.search}`, {
         method: req.method,
         headers,
         body: hasBody ? req.body : undefined,
         redirect: 'manual',
         signal: req.signal,
-      } as RequestInit)
+      }))
       const out = new Headers(res.headers)
       out.delete('content-encoding')
       out.delete('content-length')

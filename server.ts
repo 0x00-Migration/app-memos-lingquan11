@@ -12,7 +12,11 @@ const memos = new Sidecar({
   program: 'memos',
   dataSubdir: 'memos',
   // 数据、配置都放在应用数据目录；默认的 /etc/memos/config 不读
-  args: ({ socket, dataDir }) => ['--unix-sock', socket, '--data', dataDir, '--config-dir', `${dataDir}/config`],
+  args: ({ dataDir }) => ['--data', dataDir, '--config-dir', `${dataDir}/config`],
+  listen: {
+    unix: (socket) => ['--unix-sock', socket],
+    tcp: (host, port) => ['--addr', host, '--port', String(port)],
+  },
   healthPath: '/healthz',
 })
 memos.start().catch((e) => console.error('[memos] 启动失败：', e.message))
